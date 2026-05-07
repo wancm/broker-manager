@@ -2,6 +2,40 @@ package broker
 
 import "time"
 
+// WebSocket message type constants
+const (
+	MsgPlaceOrder         = "place_order"
+	MsgCancelOrder        = "cancel_order"
+	MsgGetPortfolio       = "get_portfolio"
+	MsgSubscribePortfolio = "subscribe_portfolio"
+	MsgOrderAck           = "order_ack"
+	MsgCancelAck          = "cancel_ack"
+	MsgOrderUpdate        = "order_update"
+	MsgSubscribeAck       = "subscribe_ack"
+	MsgError              = "error"
+)
+
+// Order action constants (unexported — wire values owned here)
+const (
+	actionBuy  = "BUY"
+	actionSell = "SELL"
+)
+
+// Order type constants (unexported)
+const (
+	orderTypeMarket = "MARKET"
+	orderTypeLimit  = "LIMIT"
+)
+
+// Order status constants (unexported)
+const (
+	statusPending         = "PENDING"
+	statusFilled          = "FILLED"
+	statusPartiallyFilled = "PARTIALLY_FILLED"
+	statusRejected        = "REJECTED"
+	statusCancelled       = "CANCELLED"
+)
+
 // Tick 行情快照
 type Tick struct {
 	Symbol    string  `json:"symbol"`
@@ -67,4 +101,27 @@ type Position struct {
 type PortfolioSnapshot struct {
 	Account   AccountSnapshot `json:"account"`
 	Positions []Position      `json:"positions"`
+}
+
+// 费用配置
+type FeeConfig struct {
+	CommissionPerLot float64
+	CommissionPct    float64
+	SpreadPoints     float64
+	SlippagePoints   float64
+}
+
+type SimulationConfig struct {
+	MaxVolumePerTick  float64
+	EnablePartialFill bool
+}
+
+type Trade struct {
+	OrderID    int64
+	UserAlias  string
+	Symbol     string
+	Action     string
+	Quantity   float64
+	Price      float64
+	Commission float64
 }

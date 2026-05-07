@@ -14,14 +14,27 @@ import (
 )
 
 func main() {
-	for _, p := range []string{"configs/.env", "../configs/.env"} {
+	logger := broker.NewDefaultLogger()
+
+	envCandidates := []string{
+		"configs/.env",
+		"../configs/.env",
+		"../../configs/.env",
+		"../../../configs/.env",
+	}
+	envLoaded := false
+	for _, p := range envCandidates {
 		if err := godotenv.Load(p); err == nil {
+			logger.Info("loaded env file", "path", p)
+			envLoaded = true
 			break
 		}
 	}
+	if !envLoaded {
+		logger.Info(".env not found in any candidate path, using system environment variables")
+	}
 
 	cfg := broker.LoadConfig()
-	logger := broker.NewDefaultLogger()
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -47,7 +60,7 @@ func main() {
 	mainMux.Handle("/ws", broker.NewWSHandler(store, engine, wsHub, logger))
 
 	tickMux := http.NewServeMux()
-	tickMux.Handle("/ticks", broker.NewTickListener(store, engine, logger))
+	tickMux.Handle("/ticks", broker.NewTickListener(engine, logger))
 
 	// 启动两个监听端口
 	srv := &http.Server{Addr: cfg.ServicePort, Handler: mainMux}
@@ -71,6 +84,10 @@ func main() {
 
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	srv.Shutdown(shutdownCtx)
-	tickSrv.Shutdown(shutdownCtx)
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		logger.Error("main server shutdown failed", "err", err)
+	}
+	if err := tickSrv.Shutdown(shutdownCtx); err != nil {
+		logger.Error("tick server shutdown failed", "err", err)
+	}
 }

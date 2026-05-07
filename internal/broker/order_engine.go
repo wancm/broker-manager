@@ -11,6 +11,22 @@ import (
 	"github.com/coder/websocket/wsjson"
 )
 
+// orderStorer is the subset of Store methods consumed by OrderEngine.
+type orderStorer interface {
+	GetFeeConfig(ctx context.Context, userAlias string) (FeeConfig, error)
+	GetSimulationConfig(ctx context.Context, symbol string) (SimulationConfig, error)
+	GetAccount(ctx context.Context, userAlias string) (AccountSnapshot, error)
+	UpdateAccount(ctx context.Context, userAlias string, balanceDelta float64) error
+	GetPosition(ctx context.Context, userAlias, symbol string) (Position, error)
+	UpdatePosition(ctx context.Context, userAlias, symbol string, delta, price float64) error
+	InsertOrder(ctx context.Context, o *Order) (int64, error)
+	UpdateOrderFill(ctx context.Context, orderID int64, filledQty, avgPrice, commission float64, status string) error
+	GetPendingOrdersBySymbol(ctx context.Context, symbol string) ([]Order, error)
+	InsertTrade(ctx context.Context, trade Trade) error
+	GetOrder(ctx context.Context, orderID int64) (Order, error)
+	CancelOrder(ctx context.Context, orderID int64) error
+}
+
 // WSHub 管理 WebSocket 连接，负责向指定用户推送消息
 type WSHub struct {
 	mu     sync.Mutex
@@ -56,7 +72,7 @@ func (h *WSHub) SendToUser(userAlias string, msg interface{}) {
 
 // OrderEngine 订单执行引擎
 type OrderEngine struct {
-	store      *Store
+	store      orderStorer
 	wsHub      *WSHub
 	logger     *slog.Logger
 	priceCache sync.Map // symbol -> Tick
@@ -70,6 +86,11 @@ func NewOrderEngine(store *Store, wsHub *WSHub, logger *slog.Logger) *OrderEngin
 	}
 }
 
+// UpdatePrice caches the latest tick for a symbol.
+func (e *OrderEngine) UpdatePrice(symbol string, tick Tick) {
+	e.priceCache.Store(symbol, tick)
+}
+
 func (e *OrderEngine) getTick(symbol string) (Tick, bool) {
 	v, ok := e.priceCache.Load(symbol)
 	if !ok {
@@ -79,10 +100,10 @@ func (e *OrderEngine) getTick(symbol string) (Tick, bool) {
 }
 
 func orderPrice(action string, tick Tick, slippage float64) float64 {
-	if action == "BUY" {
-		return applySlippage(tick.Ask, "BUY", slippage)
+	if action == actionBuy {
+		return applySlippage(tick.Ask, actionBuy, slippage)
 	}
-	return applySlippage(tick.Bid, "SELL", slippage)
+	return applySlippage(tick.Bid, actionSell, slippage)
 }
 
 // PlaceOrder 处理下单请求，市价单立即成交，限价单挂起
@@ -99,7 +120,7 @@ func (e *OrderEngine) PlaceOrder(ctx context.Context, req PlaceOrderRequest) (*O
 		OrderType:  req.OrderType,
 		Quantity:   req.Quantity,
 		LimitPrice: req.LimitPrice,
-		Status:     "PENDING",
+		Status:     statusPending,
 	}
 	id, err := e.store.InsertOrder(ctx, order)
 	if err != nil {
@@ -107,7 +128,7 @@ func (e *OrderEngine) PlaceOrder(ctx context.Context, req PlaceOrderRequest) (*O
 	}
 	order.ID = id
 
-	if order.OrderType == "MARKET" {
+	if order.OrderType == orderTypeMarket {
 		tick, ok := e.getTick(order.Symbol)
 		if !ok {
 			e.logger.Warn("no market price, market order pending", "symbol", order.Symbol)
@@ -115,11 +136,11 @@ func (e *OrderEngine) PlaceOrder(ctx context.Context, req PlaceOrderRequest) (*O
 		}
 		if err := e.fillMarketOrder(ctx, order, tick, feeCfg); err != nil {
 			e.logger.Error("fill market order", "orderID", order.ID, "err", err)
-			if err2 := e.store.UpdateOrderFill(ctx, order.ID, 0, 0, 0, "REJECTED"); err2 != nil {
+			if err2 := e.store.UpdateOrderFill(ctx, order.ID, 0, 0, 0, statusRejected); err2 != nil {
 				e.logger.Error("mark order rejected", "orderID", order.ID, "err", err2)
 			}
-			order.Status = "REJECTED"
-			e.wsHub.SendToUser(req.UserAlias, OrderUpdate{Type: "order_update", UserAlias: req.UserAlias, Order: *order})
+			order.Status = statusRejected
+			e.wsHub.SendToUser(req.UserAlias, OrderUpdate{Type: MsgOrderUpdate, UserAlias: req.UserAlias, Order: *order})
 			return order, nil
 		}
 	}
@@ -141,7 +162,7 @@ func (e *OrderEngine) fillMarketOrder(ctx context.Context, order *Order, tick Ti
 
 	// 计算可用资金或持仓限制
 	var maxAffordable float64
-	if order.Action == "BUY" {
+	if order.Action == actionBuy {
 		acct, err := e.store.GetAccount(ctx, order.UserAlias)
 		if err != nil {
 			return err
@@ -163,9 +184,9 @@ func (e *OrderEngine) fillMarketOrder(ctx context.Context, order *Order, tick Ti
 
 	commission := calculateCommission(feeCfg, fillQty, price)
 
-	status := "FILLED"
+	status := statusFilled
 	if fillQty < order.Quantity {
-		status = "PARTIALLY_FILLED"
+		status = statusPartiallyFilled
 	}
 	if err := e.store.UpdateOrderFill(ctx, order.ID, fillQty, price, commission, status); err != nil {
 		return err
@@ -189,7 +210,7 @@ func (e *OrderEngine) fillMarketOrder(ctx context.Context, order *Order, tick Ti
 	}
 
 	var delta float64
-	if order.Action == "BUY" {
+	if order.Action == actionBuy {
 		delta = fillQty
 	} else {
 		delta = -fillQty
@@ -199,7 +220,7 @@ func (e *OrderEngine) fillMarketOrder(ctx context.Context, order *Order, tick Ti
 	}
 
 	cashFlow := 0.0
-	if order.Action == "BUY" {
+	if order.Action == actionBuy {
 		cashFlow = -(price*fillQty + commission)
 	} else {
 		cashFlow = price*fillQty - commission
@@ -208,7 +229,7 @@ func (e *OrderEngine) fillMarketOrder(ctx context.Context, order *Order, tick Ti
 		return err
 	}
 
-	e.wsHub.SendToUser(order.UserAlias, OrderUpdate{Type: "order_update", UserAlias: order.UserAlias, Order: *order})
+	e.wsHub.SendToUser(order.UserAlias, OrderUpdate{Type: MsgOrderUpdate, UserAlias: order.UserAlias, Order: *order})
 	return nil
 }
 
@@ -223,11 +244,11 @@ func (e *OrderEngine) ProcessPendingOrders(ctx context.Context, symbol string) e
 		return nil
 	}
 	for _, order := range orders {
-		if order.OrderType == "LIMIT" {
+		if order.OrderType == orderTypeLimit {
 			shouldFill := false
-			if order.Action == "BUY" && order.LimitPrice >= tick.Ask {
+			if order.Action == actionBuy && order.LimitPrice >= tick.Ask {
 				shouldFill = true
-			} else if order.Action == "SELL" && order.LimitPrice <= tick.Bid {
+			} else if order.Action == actionSell && order.LimitPrice <= tick.Bid {
 				shouldFill = true
 			}
 			if shouldFill {
@@ -251,12 +272,12 @@ func (e *OrderEngine) CancelOrder(ctx context.Context, orderID int64) error {
 	if err != nil {
 		return err
 	}
-	if order.Status == "PENDING" {
+	if order.Status == statusPending {
 		if err := e.store.CancelOrder(ctx, orderID); err != nil {
 			return err
 		}
-		order.Status = "CANCELLED"
-		e.wsHub.SendToUser(order.UserAlias, OrderUpdate{Type: "order_update", UserAlias: order.UserAlias, Order: order})
+		order.Status = statusCancelled
+		e.wsHub.SendToUser(order.UserAlias, OrderUpdate{Type: MsgOrderUpdate, UserAlias: order.UserAlias, Order: order})
 	}
 	return nil
 }
