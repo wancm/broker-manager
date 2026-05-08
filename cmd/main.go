@@ -14,23 +14,29 @@ import (
 )
 
 func main() {
-	logger := broker.NewDefaultLogger()
-
 	envCandidates := []string{
-		"configs/.env",
-		"../configs/.env",
-		"../../configs/.env",
-		"../../../configs/.env",
+		".env",
+		"../.env",
+		"../../.env",
+		"../../../.env",
 	}
 	envLoaded := false
 	for _, p := range envCandidates {
 		if err := godotenv.Load(p); err == nil {
-			logger.Info("loaded env file", "path", p)
 			envLoaded = true
 			break
 		}
 	}
-	if !envLoaded {
+
+	loggerWSURL := os.Getenv("LOGGER_WS_URL")
+	if loggerWSURL == "" {
+		loggerWSURL = "ws://127.0.0.1:9500"
+	}
+	logger, logFwd := broker.NewLoggerWithWS(os.Getenv("LOG_FORMAT"), loggerWSURL, "broker-manager")
+
+	if envLoaded {
+		logger.Info("loaded env file")
+	} else {
 		logger.Info(".env not found in any candidate path, using system environment variables")
 	}
 
@@ -38,6 +44,7 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	go logFwd.Run(ctx)
 
 	pool, err := pgxpool.New(ctx, cfg.DBConn)
 	if err != nil {

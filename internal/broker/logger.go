@@ -6,11 +6,12 @@ import (
 )
 
 func NewDefaultLogger() *slog.Logger {
+	opts := handlerOpts()
 	var handler slog.Handler
 	if os.Getenv("LOG_FORMAT") == "json" {
-		handler = slog.NewJSONHandler(os.Stdout, nil)
+		handler = slog.NewJSONHandler(os.Stdout, opts)
 	} else {
-		handler = slog.NewTextHandler(os.Stdout, nil)
+		handler = slog.NewTextHandler(os.Stdout, opts)
 	}
 	return slog.New(handler)
 }
