@@ -70,19 +70,58 @@ func (h *WSHub) SendToUser(userAlias string, msg interface{}) {
 	}
 }
 
-// OrderEngine 订单执行引擎
-type OrderEngine struct {
-	store      orderStorer
-	wsHub      *WSHub
-	logger     *slog.Logger
-	priceCache sync.Map // symbol -> Tick
+// BroadcastHub pushes order updates to all subscribers on :8000.
+type BroadcastHub struct {
+	mu     sync.Mutex
+	conns  map[*websocket.Conn]bool
+	logger *slog.Logger
 }
 
-func NewOrderEngine(store *Store, wsHub *WSHub, logger *slog.Logger) *OrderEngine {
+func NewBroadcastHub(logger *slog.Logger) *BroadcastHub {
+	return &BroadcastHub{conns: make(map[*websocket.Conn]bool), logger: logger}
+}
+
+func (b *BroadcastHub) Add(conn *websocket.Conn) {
+	b.mu.Lock()
+	b.conns[conn] = true
+	b.mu.Unlock()
+}
+
+func (b *BroadcastHub) Remove(conn *websocket.Conn) {
+	b.mu.Lock()
+	delete(b.conns, conn)
+	b.mu.Unlock()
+}
+
+func (b *BroadcastHub) Broadcast(msg interface{}) {
+	b.mu.Lock()
+	snapshot := make([]*websocket.Conn, 0, len(b.conns))
+	for conn := range b.conns {
+		snapshot = append(snapshot, conn)
+	}
+	b.mu.Unlock()
+	for _, conn := range snapshot {
+		if err := wsjson.Write(context.Background(), conn, msg); err != nil {
+			b.logger.Warn("broadcast failed", "err", err)
+		}
+	}
+}
+
+// OrderEngine 订单执行引擎
+type OrderEngine struct {
+	store         orderStorer
+	wsHub         *WSHub
+	broadcastHub  *BroadcastHub
+	logger        *slog.Logger
+	priceCache    sync.Map // symbol -> Tick
+}
+
+func NewOrderEngine(store *Store, wsHub *WSHub, broadcastHub *BroadcastHub, logger *slog.Logger) *OrderEngine {
 	return &OrderEngine{
-		store:  store,
-		wsHub:  wsHub,
-		logger: logger,
+		store:        store,
+		wsHub:        wsHub,
+		broadcastHub: broadcastHub,
+		logger:       logger,
 	}
 }
 
@@ -140,7 +179,9 @@ func (e *OrderEngine) PlaceOrder(ctx context.Context, req PlaceOrderRequest) (*O
 				e.logger.Error("mark order rejected", "orderID", order.ID, "err", err2)
 			}
 			order.Status = statusRejected
-			e.wsHub.SendToUser(req.UserAlias, OrderUpdate{Type: MsgOrderUpdate, UserAlias: req.UserAlias, Order: *order})
+			update := OrderUpdate{Type: MsgOrderUpdate, UserAlias: req.UserAlias, Order: *order}
+			e.wsHub.SendToUser(req.UserAlias, update)
+			e.broadcastHub.Broadcast(update)
 			return order, nil
 		}
 	}
@@ -229,7 +270,9 @@ func (e *OrderEngine) fillMarketOrder(ctx context.Context, order *Order, tick Ti
 		return err
 	}
 
-	e.wsHub.SendToUser(order.UserAlias, OrderUpdate{Type: MsgOrderUpdate, UserAlias: order.UserAlias, Order: *order})
+	update := OrderUpdate{Type: MsgOrderUpdate, UserAlias: order.UserAlias, Order: *order}
+	e.wsHub.SendToUser(order.UserAlias, update)
+	e.broadcastHub.Broadcast(update)
 	return nil
 }
 
@@ -277,7 +320,9 @@ func (e *OrderEngine) CancelOrder(ctx context.Context, orderID int64) error {
 			return err
 		}
 		order.Status = statusCancelled
-		e.wsHub.SendToUser(order.UserAlias, OrderUpdate{Type: MsgOrderUpdate, UserAlias: order.UserAlias, Order: order})
+		update := OrderUpdate{Type: MsgOrderUpdate, UserAlias: order.UserAlias, Order: order}
+		e.wsHub.SendToUser(order.UserAlias, update)
+		e.broadcastHub.Broadcast(update)
 	}
 	return nil
 }
